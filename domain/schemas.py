@@ -63,6 +63,8 @@ class FeedbackResponse:
     questionnaire_version: Optional[str] = None
 
     def validate(self, scale_min: float = 1.0, scale_max: float = 7.0) -> None:
+        if self.evidence_class not in (EvidenceClass.OBSERVED, EvidenceClass.SYNTHETIC):
+            raise ValueError("反馈记录 evidence_class 只能是 O 或 S")
         if not self.feedback_id.strip():
             raise ValueError("feedback_id 不能为空")
         if not self.source.strip():
@@ -75,6 +77,8 @@ class FeedbackResponse:
             raise ValueError("occurred_at 必须包含时区")
         if not self.consent_status.strip():
             raise ValueError("consent_status 不能为空")
+        from domain.research_taxonomy import ITEM_BY_CODE
+
         seen = set()
         for code, score in self.item_responses:
             if code in seen:
@@ -82,6 +86,8 @@ class FeedbackResponse:
             seen.add(code)
             if not code.strip():
                 raise ValueError("item_code 不能为空")
+            if code not in ITEM_BY_CODE:
+                raise ValueError(f"当前研究问卷不包含题项: {code}")
             if not scale_min <= float(score) <= scale_max:
                 raise ValueError(
                     f"{code} 得分必须在 {scale_min:g} 到 {scale_max:g} 之间"
