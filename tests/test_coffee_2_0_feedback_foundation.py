@@ -143,15 +143,15 @@ def test_feedback_csv_import_reports_row_level_errors(tmp_path):
     importer = FeedbackImportService(repository)
     csv_path = tmp_path / "feedback.csv"
     csv_path.write_text(
-        "feedback_id,customer_id,occurred_at,source,evidence_class,consent_status,Q26,Q24\n"
-        "FB-001,M-001,2026-12-01T10:00:00+08:00,survey,O,yes,6,\n"
-        "FB-002,M-002,2026-12-01T10:00:00+08:00,survey,O,yes,5,4\n",
+        "feedback_id,customer_id,occurred_at,source,evidence_class,consent_status,Q26\n"
+        "FB-001,M-001,2026-12-01T10:00:00+08:00,survey,O,yes,6\n"
+        "FB-002,M-002,2026-12-01T10:00:00+08:00,survey,O,yes,8\n",
         encoding="utf-8",
     )
     report = importer.import_csv(csv_path)
     assert report["imported"] == 1
     assert len(report["failed"]) == 1
-    assert "未纳入当前问卷版本" in report["failed"][0]["reason"]
+    assert "必须在 1 到 7" in report["failed"][0]["reason"]
     assert [row["feedback_id"] for row in repository.list_feedback()] == ["FB-001"]
 
 
@@ -167,3 +167,15 @@ def test_csv_import_rejects_research_class_for_customer_feedback(tmp_path):
     report = importer.import_csv(csv_path)
     assert report["imported"] == 0
     assert "只能是 O 或 S" in report["failed"][0]["reason"]
+
+
+def test_csv_import_rejects_excluded_q24_column(tmp_path):
+    path = setup_db(tmp_path)
+    importer = FeedbackImportService(FeedbackRepository(path))
+    csv_path = tmp_path / "excluded_item.csv"
+    csv_path.write_text(
+        "feedback_id,occurred_at,source,evidence_class,consent_status,Q24\\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="未纳入当前问卷版本"):
+        importer.import_csv(csv_path)
