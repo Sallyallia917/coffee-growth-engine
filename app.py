@@ -1,4 +1,5 @@
 import csv
+import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -7,6 +8,12 @@ import streamlit as st
 
 from services.campaign_service import build_campaign_context
 from services.llm_service import LLMServiceError, generate_marketing_plan
+from domain.schemas import EvidenceClass
+from infrastructure.database import initialize_database
+from repositories.feedback_repository import FeedbackRepository
+from repositories.research_evidence_repository import ResearchEvidenceRepository
+from services.experience_analytics_service import ExperienceAnalyticsService
+from services.feedback_import_service import FeedbackImportService
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -197,9 +204,204 @@ def _render_marketing_plan(plan: dict[str, Any]) -> None:
             st.write(f"- {note}")
 
 
+
+def _render_experience_workspace() -> None:
+    """Render the research-grounded customer experience workspace."""
+    st.header("消费者体验分析")
+    st.write(
+        "基于 TS 咖啡消费者满意度研究的三个体验维度，"
+        "查看消费者反馈的题项分布、样本覆盖和缺失情况。"
+    )
+    database_path = DATA_DIR / "coffee_growth_engine_2_0.sqlite3"
+    initialize_database(database_path)
+    evidence_repository = ResearchEvidenceRepository(database_path)
+    evidence_repository.seed_taxonomy()
+    feedback_repository = FeedbackRepository(database_path)
+    analytics = ExperienceAnalyticsService(feedback_repository)
+
+    st.info(
+        "研究论文的 226 份问卷是聚合研究证据，不是当前会员反馈数据。"
+        "请导入经授权的消费者反馈；演示数据必须标记为 S（模拟数据）。"
+    )
+
+    with st.expander("导入消费者反馈 CSV", expanded=False):
+        st.caption(
+            "必填列：feedback_id、occurred_at（含时区）、source、"
+            "evidence_class（O/S）、consent_status。"
+            "可选列：customer_id、order_id、store_id、raw_text、questionnaire_version；"
+            "题项列使用 Q8、Q9 等研究题项编码，分值范围为 1–7。"
+        )
+        uploaded = st.file_uploader(
+            "选择反馈 CSV 文件",
+            type=["csv"],
+            key="experience_feedback_csv",
+        )
+        if uploaded is not None and st.button("导入反馈数据", key="import_experience_feedback"):
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb", suffix=".csv", delete=False
+                ) as temporary:
+                    temporary.write(uploaded.getvalue())
+                    temp_path = Path(temporary.name)
+                report = FeedbackImportService(feedback_repository).import_csv(temp_path)
+                st.session_state["experience_import_report"] = report
+                st.success(f"成功导入 {report['imported']} 条反馈记录。")
+                if report["failed"]:
+                    st.warning(f"{len(report['failed'])} 行未导入，请检查错误明细。")
+            except (OSError, ValueError) as exc:
+                st.error(f"导入失败：{exc}")
+            finally:
+                if temp_path is not None:
+                    temp_path.unlink(missing_ok=True)
+
+        import_report = st.session_state.get("experience_import_report")
+        if import_report:
+            st.metric("最近一次成功导入", import_report["imported"])
+            if import_report["failed"]:
+                st.dataframe(
+                    import_report["failed"],
+                    hide_index=True,
+                    use_container_width=True,
+                )
+
+    evidence_choice = st.radio(
+        "数据类型",
+        ["实际观察反馈（O）", "模拟反馈（S）"],
+        horizontal=True,
+        key="experience_evidence_choice",
+    )
+    evidence_class = (
+        EvidenceClass.OBSERVED
+        if evidence_choice.startswith("实际")
+        else EvidenceClass.SYNTHETIC
+    )
+    all_feedback = feedback_repository.list_feedback()
+    selected_feedback = [
+        row for row in all_feedback
+        if row["evidence_class"] == evidence_class.value
+    ]
+    customer_ids = sorted({
+        row["customer_id"] for row in selected_feedback if row["customer_id"]
+    })
+    store_ids = sorted({
+        row["store_id"] for row in selected_feedback if row["store_id"]
+    })
+
+    filter_col1, filter_col2 = st.columns(2)
+    with filter_col1:
+        customer_choice = st.selectbox(
+            "会员筛选",
+            ["全部会员", *customer_ids],
+            key="experience_customer_filter",
+        )
+    with filter_col2:
+        store_choice = st.selectbox(
+            "门店筛选",
+            ["全部门店", *store_ids],
+            key="experience_store_filter",
+        )
+
+    report = analytics.build_dimension_report(
+        evidence_class=evidence_class,
+        customer_id=None if customer_choice == "全部会员" else customer_choice,
+        store_id=None if store_choice == "全部门店" else store_choice,
+    )
+
+    metric_cols = st.columns(3)
+    metric_cols[0].metric("反馈记录数", report["feedback_count"])
+    metric_cols[1].metric("关联会员数", len({
+        row["customer_id"] for row in selected_feedback
+        if row["customer_id"]
+        and (customer_choice == "全部会员" or row["customer_id"] == customer_choice)
+        and (store_choice == "全部门店" or row["store_id"] == store_choice)
+    }))
+    metric_cols[2].metric("数据类型", report["evidence_label"])
+
+    st.subheader("三个消费者体验维度")
+    for dimension in report["dimensions"]:
+        with st.expander(
+            f"{dimension['dimension_id']} · {dimension['dimension_name']}",
+            expanded=True,
+        ):
+            st.caption(dimension["dimension_description"])
+            col1, col2, col3 = st.columns(3)
+            col1.metric("反馈样本", dimension["feedback_count"])
+            col2.metric("已回答题项数", dimension["answered_response_cells"])
+            col3.metric(
+                "缺失率",
+                (
+                    f"{dimension['missing_rate']:.1%}"
+                    if dimension["missing_rate"] is not None
+                    else "暂无数据"
+                ),
+            )
+            st.caption(dimension["dimension_mean_status"])
+            item_rows = [
+                {
+                    "题项": item["item_code"],
+                    "研究内容": item["wording"],
+                    "回答数": item["response_count"],
+                    "缺失数": item["missing_count"],
+                    "原始均值": item["mean_raw_score"],
+                    **{
+                        f"{score}分": item["distribution"][str(score)]
+                        for score in range(1, 8)
+                    },
+                }
+                for item in dimension["items"]
+            ]
+            st.dataframe(item_rows, hide_index=True, use_container_width=True)
+
+    with st.expander("会员反馈明细"):
+        filtered_rows = [
+            row for row in selected_feedback
+            if (customer_choice == "全部会员" or row["customer_id"] == customer_choice)
+            and (store_choice == "全部门店" or row["store_id"] == store_choice)
+        ]
+        if filtered_rows:
+            st.dataframe(
+                [
+                    {
+                        "反馈编号": row["feedback_id"],
+                        "会员编号": row["customer_id"] or "匿名",
+                        "订单编号": row["order_id"] or "未关联",
+                        "门店": row["store_id"] or "未填写",
+                        "时间": row["occurred_at"],
+                        "来源": row["source"],
+                        "证据等级": row["evidence_class"],
+                        "题项回答数": len(row["item_responses"]),
+                    }
+                    for row in filtered_rows
+                ],
+                hide_index=True,
+                use_container_width=True,
+            )
+        else:
+            st.info("当前筛选条件下没有反馈记录。")
+
+    with st.expander("研究口径与分析限制"):
+        for limitation in report["limitations"]:
+            st.write(f"- {limitation}")
+        st.write(
+            "- 论文中的 Cronbach's alpha 和因子载荷属于研究样本层面的统计结果，"
+            "不直接代表当前会员群体的体验得分。"
+        )
+        st.write(
+            "- 当前页面不将反馈分数解释为满意/不满意，也不推断流失原因。"
+        )
+
 def main() -> None:
     st.set_page_config(page_title="Coffee Growth Engine", page_icon="☕", layout="wide")
-    st.title("☕ AI 咖啡营销方案")
+    st.title("☕ Coffee Growth Engine")
+    page = st.sidebar.radio(
+        "工作空间", ["营销方案", "消费者体验分析"], key="coffee_workspace"
+    )
+    if page == "消费者体验分析":
+        _render_experience_workspace()
+        return
+
+    st.header("AI 咖啡营销方案")
     st.write("先由确定性业务规则完成人群、商品和优惠券校验，再生成营销方案。")
 
     try:
